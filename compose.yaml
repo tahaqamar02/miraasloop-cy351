@@ -1,0 +1,29 @@
+name: miraasloop
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: miraasloop
+      POSTGRES_USER: miraasloop
+      POSTGRES_PASSWORD: miraasloop-local-db
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U miraasloop -d miraasloop"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://miraasloop:miraasloop-local-db@db:5432/miraasloop
+      PORT: 3001
+      APP_HOST: 0.0.0.0
+      APP_ORIGIN: http://localhost:${WEB_PORT:-5173}
+    ports:
+      - "127.0.0.1:${WEB_PORT:-5173}:3001"
+volumes:
+  postgres-data:

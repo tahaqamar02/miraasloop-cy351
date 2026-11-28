@@ -1,0 +1,47 @@
+import { hashPassword } from '../backend/src/passwords.js';
+
+const password = 'MiraasLoop-demo-2026';
+const accounts = [
+  ['lender', 'Noor Studio', 'lender'],
+  ['organiser', 'Amina Exhibitions', 'organiser'],
+  ['organiser-b', 'Bilal Exhibitions', 'organiser'],
+  ['conservator', 'Samira Conservation', 'conservator'],
+  ['officer', 'Idris Archive', 'officer'],
+];
+
+export async function seed(client) {
+  for (const [name, displayName, role] of accounts) {
+    const email = `${name}@miraasloop.test`;
+    await client.query(
+      `INSERT INTO users (email, display_name, password_hash, role)
+       VALUES ($1, $2, $3, $4) ON CONFLICT (email) DO NOTHING`,
+      [email, displayName, await hashPassword(password), role],
+    );
+  }
+
+  for (const artifact of [
+    ['pottery', 'Indigo pottery replica', 'A glazed clay replica inspired by regional pottery.'],
+    ['photo', 'Courtyard photograph', 'A fictional archival print of a courtyard after rain.'],
+    ['panel', 'Calligraphy study panel', 'A practice panel with black ink on cream paper.'],
+  ]) {
+    await client.query(
+      `INSERT INTO artifacts (owner_id, seed_key, title, description)
+       SELECT id, $1, $2, $3 FROM users WHERE email = 'lender@miraasloop.test'
+       ON CONFLICT (seed_key) DO NOTHING`,
+      artifact,
+    );
+  }
+
+  for (const [request, email, exhibition, artifact] of [
+    ['spring-study', 'organiser@miraasloop.test', 'Spring pottery study', 'pottery'],
+    ['courtyard-study', 'organiser-b@miraasloop.test', 'Courtyard photography study', 'photo'],
+  ]) {
+    await client.query(
+      `INSERT INTO loan_requests (artifact_id, organiser_id, exhibition, starts_on, ends_on, seed_key)
+       SELECT artifacts.id, users.id, $3, DATE '2027-03-10', DATE '2027-03-14', $1
+       FROM artifacts CROSS JOIN users WHERE artifacts.seed_key = $4 AND users.email = $2
+       ON CONFLICT (seed_key) DO NOTHING`,
+      [request, email, exhibition, artifact],
+    );
+  }
+}
