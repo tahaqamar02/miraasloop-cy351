@@ -52,3 +52,8 @@ button.secondary { background: #fffcf4; color: #203c33; }
 .dates { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
 [role="status"]:empty { display: none; }
 .auth > button { margin-top: .8rem; }
+.story { margin-top: .4rem; font-style: italic; color: #4a5248; }
+.actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .5rem; }
+.actions button { padding: .35rem .6rem; }
+.loan-detail pre { background: #f0ece0; padding: .6rem; border-radius: .3rem; overflow-x: auto; font-size: .85rem; }
+.loan-detail span { font-weight: 700; }
