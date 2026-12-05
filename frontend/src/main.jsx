@@ -82,10 +82,10 @@ function Catalog({ artifacts, onSearch }) {
         <li key={artifact.id}>
           <h3>#{artifact.id} · {artifact.title}</h3>
           <p>{artifact.description}</p>
-          {/* VULN V05 (stored XSS): the lender-authored story is rendered as
-              raw HTML. A story saved as e.g. <img src=x onerror=...> executes
-              in every viewer's browser, including staff. */}
-          {artifact.story && <div className="story" dangerouslySetInnerHTML={{ __html: artifact.story }}/>}
+          {/* FIX V05: render the lender-authored story as TEXT. React escapes
+              it, the server also stores it HTML-encoded, and the CSP blocks
+              inline scripts — three independent controls against stored XSS. */}
+          {artifact.story && <div className="story">{artifact.story}</div>}
         </li>
       ))}</ul>
     </section>

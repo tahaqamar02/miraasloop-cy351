@@ -5,14 +5,14 @@
 
 MiraasLoop is a local web application for lending small heritage-display objects (or replicas) to temporary community and student exhibitions. It follows a loan from an owner's offer through consent, condition check, archive approval, handover, return and final closure. The interesting part is not catalog CRUD: each step belongs to a different role, and earlier approvals should not be editable by the next actor.
 
-> **Branch status (Phase 2):** this `vulnerable` branch is the **complete,
-> runnable vulnerable version**. It contains eleven intentional, documented,
-> exploitable weaknesses (V01–V11) plus one chained exploit, each tagged
-> `VULN Vxx` in `backend/src/server.js`. See **[docs/findings-log.md](docs/findings-log.md)**
-> and `evidence/vulnerable-exploit-run.txt`.
->
-> ⚠️ **Do not deploy.** Localhost / isolated lab only, synthetic data only. The
-> matching mitigations live on the `hardened` branch.
+> **Branch status (Phase 3):** this `hardened` branch is the **mitigated
+> version**. It keeps the full business functionality of the `vulnerable`
+> branch while fixing every finding (V01–V11) and the chain. Each fix is tagged
+> `FIX Vxx` in `backend/src/server.js`. The identical exploit suite now reports
+> **0/12 EXPLOITED** (`evidence/hardened-exploit-run.txt`). See
+> **[docs/findings-log.md](docs/findings-log.md)** for the findings these fixes
+> answer, and compare branches with
+> `git diff vulnerable..hardened -- backend/src/server.js`.
 
 ## Run it (both branches)
 

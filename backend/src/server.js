@@ -1,13 +1,12 @@
 // ===========================================================================
-//  MiraasLoop API  --  VULNERABLE BRANCH (Phase 2)
+//  MiraasLoop API  --  HARDENED BRANCH (Phase 3)
 // ---------------------------------------------------------------------------
-//  This file is the intentionally insecure version of the application. Every
-//  deliberate weakness is tagged `VULN Vxx` and is documented in
-//  docs/findings-log.md. The hardened branch fixes each one in place.
-//
-//  DO NOT DEPLOY. Localhost / isolated lab only, synthetic data only.
+//  Same business functionality as the vulnerable branch, with every finding
+//  from docs/findings-log.md fixed. Each fix is tagged `FIX Vxx` next to the
+//  code it protects; diff against the vulnerable branch to see the change:
+//      git diff vulnerable..hardened -- backend/src/server.js
 // ===========================================================================
-import { randomBytes, randomInt } from 'node:crypto';
+import { randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -38,47 +37,70 @@ const cookie = {
   secure: new URL(APP_ORIGIN).protocol === 'https:',
 };
 const accountColumns = 'id, email, display_name AS "displayName", role';
+// FIX V04-adjacent: the API never projects the password_hash column, so even a
+// query mistake cannot stream hashes to clients.
 const artifactColumns = 'id, title, description, story';
 const loanColumns = `id, artifact_id AS "artifactId", organiser_id AS "organiserId",
                      exhibition, starts_on::text AS "startsOn", ends_on::text AS "endsOn",
                      status, lender_consented AS "lenderConsented", reviewer_id AS "reviewerId",
                      approver_id AS "approverId", decision_reason AS "decisionReason"`;
 
-// VULN V05 support: content-security-policy is disabled on the vulnerable
-// branch so that injected inline markup/scripts actually execute in the
-// browser. The hardened branch restores a strict CSP.
-app.use(helmet({ contentSecurityPolicy: false, strictTransportSecurity: false }));
+// FIX V05: restore a strict Content-Security-Policy. Even if encoded output
+// were bypassed, inline script execution is blocked. Scripts/objects are
+// locked to same-origin; no 'unsafe-inline' for scripts.
+app.use(helmet({
+  strictTransportSecurity: false,
+  contentSecurityPolicy: {
+    useDefaults: true,
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'"],
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      imgSrc: ["'self'", 'data:'],
+      objectSrc: ["'none'"],
+      baseUri: ["'self'"],
+      frameAncestors: ["'none'"],
+      upgradeInsecureRequests: null,
+    },
+  },
+}));
 
-// VULN V07 (CORS misconfiguration): the server reflects whatever Origin the
-// browser sends and then grants credentialed cross-origin access. Any website
-// the victim visits can read authenticated JSON (e.g. GET /me) in their
-// browser. A correct allowlist belongs here instead.
+// FIX V07: strict CORS. Only the exact app origin may make credentialed
+// cross-origin requests; arbitrary origins are never reflected.
 app.use('/api', (req, res, next) => {
   const origin = req.get('Origin');
-  if (origin) {
-    res.set('Access-Control-Allow-Origin', origin);               // reflected
+  if (origin && origin === APP_ORIGIN) {
+    res.set('Access-Control-Allow-Origin', APP_ORIGIN);
     res.set('Access-Control-Allow-Credentials', 'true');
     res.set('Vary', 'Origin');
     res.set('Access-Control-Allow-Headers', 'Content-Type');
     res.set('Access-Control-Allow-Methods', 'GET, POST, PATCH, OPTIONS');
   }
-  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  if (req.method === 'OPTIONS') return res.sendStatus(origin === APP_ORIGIN ? 204 : 403);
   next();
 });
 
 app.use('/api/v1', api);
 
-// VULN V06 (CSRF) support: the Phase 1 skeleton rejected cross-origin POSTs and
-// required application/json. The vulnerable branch drops both of those checks
-// and also accepts urlencoded form bodies, so a plain auto-submitting HTML
-// form on an attacker page can drive any state-changing action using the
-// victim's cookie. Only a cache header is set here.
+// FIX V06: CSRF defence for every state-changing request — reject a missing or
+// foreign Origin and require a JSON content type. Combined with the
+// SameSite=strict session cookie this blocks cross-site form and fetch POSTs.
+const isUpload = req => req.method === 'POST' && req.path.endsWith('/attachments');
 api.use((req, res, next) => {
   res.set('Cache-Control', 'no-store');
+  if (['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method)) {
+    const origin = req.get('Origin');
+    if (!origin || origin !== APP_ORIGIN) return fail(res, 403, 'Origin is not allowed.');
+    if (!isUpload(req) && !req.is('application/json')) return fail(res, 415, 'Send application/json.');
+  }
   next();
 });
-api.use(express.json({ limit: '16kb' }));
-api.use(express.urlencoded({ extended: false, limit: '16kb' }));
+api.use((req, res, next) => {
+  // Uploads carry raw binary bodies; everything else is JSON only (no urlencoded
+  // parser, so "simple" cross-site form posts cannot reach the handlers).
+  if (isUpload(req)) return next();
+  express.json({ limit: '16kb' })(req, res, next);
+});
 
 function fail(res, status, error) {
   return res.status(status).json({ error });
@@ -112,6 +134,21 @@ function validDate(value) {
   return !Number.isNaN(date.valueOf()) && date.toISOString().slice(0, 10) === value;
 }
 
+// FIX V05: encode untrusted rich text on the way in; the client also renders it
+// as text. Either control alone stops the stored XSS; both are applied.
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, ch => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]
+  ));
+}
+
+function constantTimeEquals(a, b) {
+  const ba = Buffer.from(String(a));
+  const bb = Buffer.from(String(b));
+  if (ba.length !== bb.length) return false;
+  return timingSafeEqual(ba, bb);
+}
+
 async function audit(actorId, action, loanId = null, detail = '') {
   await pool.query(
     'INSERT INTO audit_events (actor_id, action, loan_id, detail) VALUES ($1, $2, $3, $4)',
@@ -136,6 +173,21 @@ api.use(session({
 const dummyHash = await hashPassword(randomBytes(32).toString('hex'));
 
 // --------------------------------------------------------------------------
+//  Simple in-memory throttles (defence in depth). A persistent store would be
+//  used in production; for a single-process lab target this is sufficient and
+//  demonstrates the control.
+// --------------------------------------------------------------------------
+const attempts = new Map();   // key -> { count, until }
+function throttle(key, limit, windowMs) {
+  const now = Date.now();
+  const rec = attempts.get(key);
+  if (rec && rec.until > now && rec.count >= limit) return false;
+  if (!rec || rec.until <= now) attempts.set(key, { count: 1, until: now + windowMs });
+  else rec.count += 1;
+  return true;
+}
+
+// --------------------------------------------------------------------------
 //  Identity and session
 // --------------------------------------------------------------------------
 api.post('/auth/register', async (req, res) => {
@@ -158,6 +210,9 @@ api.post('/auth/login', async (req, res) => {
   const email = emailField(req.body?.email);
   const password = req.body?.password;
   if (!email || !validPassword(password)) return fail(res, 401, 'Invalid email or password.');
+  if (!throttle(`login:${email}`, 30, 15 * 60 * 1000)) {
+    return fail(res, 429, 'Too many attempts. Try again later.');
+  }
   const { rows: [account] } = await pool.query(
     `SELECT ${accountColumns}, password_hash FROM users WHERE email = $1`, [email],
   );
@@ -176,11 +231,12 @@ api.post('/auth/login', async (req, res) => {
   res.json(account);
 });
 
-// VULN V01 (broken session logout): logout clears the browser cookie but never
-// destroys the server-side session row. Anyone who already captured the session
-// id (XSS exfiltration, shared machine, proxy log) keeps a fully valid session
-// even after the user "signs out". The fix is req.session.destroy().
-api.post('/auth/logout', (req, res) => {
+// FIX V01: destroy the server-side session row on logout, so a captured session
+// id is useless afterwards.
+api.post('/auth/logout', async (req, res) => {
+  await new Promise((resolve, reject) => {
+    req.session.destroy(error => error ? reject(error) : resolve());
+  });
   res.clearCookie(cookieName, cookie).sendStatus(204);
 });
 
@@ -194,9 +250,9 @@ async function requireAccount(req, res, next) {
   next();
 }
 
-function requireRole(role) {
+function requireRole(...roles) {
   return (req, res, next) => {
-    if (req.account.role !== role) return fail(res, 403, 'This action requires a different role.');
+    if (!roles.includes(req.account.role)) return fail(res, 403, 'This action requires a different role.');
     next();
   };
 }
@@ -206,27 +262,24 @@ api.get('/me', requireAccount, (req, res) => res.json(req.account));
 // --------------------------------------------------------------------------
 //  Catalog and attachments
 // --------------------------------------------------------------------------
-// VULN V04 (SQL injection): the search term is concatenated straight into the
-// SQL text instead of being passed as a parameter. A crafted `q` can break out
-// of the string literal and UNION-select from other tables (e.g. password
-// hashes). The hardened branch uses a parameterised query.
+// FIX V04: the search term is a bound parameter, never concatenated into SQL.
 api.get('/artifacts', requireAccount, async (req, res) => {
-  const q = req.query.q === undefined ? '' : String(req.query.q);
-  const sql =
+  const q = req.query.q === undefined ? '' : field(req.query.q, 100, 0);
+  if (q === null) return fail(res, 400, 'Search must be text of up to 100 characters.');
+  const { rows } = await pool.query(
     `SELECT ${artifactColumns} FROM artifacts
-     WHERE lower(title) LIKE lower('%${q}%') OR lower(description) LIKE lower('%${q}%')
-     ORDER BY id DESC LIMIT 100`;
-  const { rows } = await pool.query(sql);
+     WHERE strpos(lower(title), lower($1)) > 0 OR strpos(lower(description), lower($1)) > 0
+     ORDER BY id DESC LIMIT 100`,
+    [q],
+  );
   res.json(rows);
 });
 
 api.post('/artifacts', requireAccount, requireRole('lender'), async (req, res) => {
   const title = field(req.body?.title, 100);
   const description = field(req.body?.description, 1000);
-  // VULN V05 (stored XSS): the lender-authored "story" is stored verbatim and
-  // later rendered as raw HTML on the artifact/loan detail pages. No encoding
-  // or sanitisation is applied here or at render time.
-  const story = typeof req.body?.story === 'string' ? req.body.story.slice(0, 4000) : '';
+  // FIX V05: encode the lender-authored story before storing it.
+  const story = typeof req.body?.story === 'string' ? escapeHtml(req.body.story.slice(0, 4000)) : '';
   if (!title || !description) return fail(res, 400, 'Provide an artifact title and description.');
   const { rows: [artifact] } = await pool.query(
     `INSERT INTO artifacts (owner_id, title, description, story)
@@ -246,28 +299,40 @@ api.get('/artifacts/:id', requireAccount, async (req, res) => {
   res.json(artifact);
 });
 
-// VULN V08 (unsafe file upload): the raw body is stored as-is and the stored
-// content type is whatever the client declared in the Content-Type header. No
-// MIME sniffing, extension allowlist, or size/type validation. The download
-// route then streams the file back INLINE, so an uploaded .html/.svg runs in
-// the victim's browser under the app origin. Any signed-in user can also fetch
-// any attachment id (no ownership check). The hardened branch validates the
-// content, stores opaquely, and forces an attachment download.
+// FIX V08: validate the real content (magic bytes) against an image allowlist,
+// ignore the client-declared type, store under an opaque name, and only let the
+// artifact owner or staff upload.
+const ALLOWED_UPLOADS = {
+  'image/png': bytes => bytes.length > 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47,
+  'image/jpeg': bytes => bytes.length > 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff,
+  'image/gif': bytes => bytes.length > 6 && bytes.slice(0, 6).toString('latin1').startsWith('GIF8'),
+  'image/webp': bytes => bytes.length > 12 && bytes.slice(0, 4).toString('latin1') === 'RIFF' && bytes.slice(8, 12).toString('latin1') === 'WEBP',
+};
+function detectType(bytes) {
+  for (const [type, test] of Object.entries(ALLOWED_UPLOADS)) if (test(bytes)) return type;
+  return null;
+}
 const rawUpload = express.raw({ type: () => true, limit: '5mb' });
 api.post('/artifacts/:id/attachments', requireAccount, rawUpload, async (req, res) => {
   const id = Number(req.params.id);
   if (!integerId(id)) return fail(res, 404, 'Artifact not found.');
-  const originalName = field(req.get('X-Filename') || 'upload.bin', 255);
-  const contentType = req.get('Content-Type') || 'application/octet-stream';
+  const { rows: [artifact] } = await pool.query('SELECT owner_id FROM artifacts WHERE id = $1', [id]);
+  if (!artifact) return fail(res, 404, 'Artifact not found.');
+  if (artifact.owner_id !== req.account.id && !['officer', 'conservator'].includes(req.account.role)) {
+    return fail(res, 403, 'You cannot attach files to this artifact.');
+  }
   const bytes = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-  if (!originalName || !bytes.length) return fail(res, 400, 'Provide a file body and X-Filename header.');
-  const storedName = `${Date.now()}-${randomBytes(6).toString('hex')}`;
+  if (!bytes.length) return fail(res, 400, 'Provide a file body.');
+  const detected = detectType(bytes);
+  if (!detected) return fail(res, 415, 'Only PNG, JPEG, GIF or WEBP images are accepted.');
+  const storedName = `${randomBytes(16).toString('hex')}`;         // opaque, no caller-controlled name/ext
   await writeFile(join(UPLOAD_DIR, storedName), bytes);
+  const originalName = field(req.get('X-Filename') || 'image', 255) || 'image';
   const { rows: [attachment] } = await pool.query(
     `INSERT INTO attachments (artifact_id, uploader_id, original_name, stored_name, content_type, byte_size)
      VALUES ($1, $2, $3, $4, $5, $6)
      RETURNING id, original_name AS "originalName", content_type AS "contentType", byte_size AS "byteSize"`,
-    [id, req.account.id, originalName, storedName, contentType, bytes.length],
+    [id, req.account.id, originalName, storedName, detected, bytes.length],
   );
   res.status(201).json(attachment);
 });
@@ -276,14 +341,22 @@ api.get('/attachments/:id', requireAccount, async (req, res) => {
   const id = Number(req.params.id);
   if (!integerId(id)) return fail(res, 404, 'Attachment not found.');
   const { rows: [file] } = await pool.query(
-    `SELECT stored_name AS "storedName", original_name AS "originalName", content_type AS "contentType"
-     FROM attachments WHERE id = $1`, [id],
+    `SELECT a.stored_name AS "storedName", a.content_type AS "contentType", a.uploader_id AS "uploaderId",
+            art.owner_id AS "ownerId"
+     FROM attachments a JOIN artifacts art ON art.id = a.artifact_id WHERE a.id = $1`, [id],
   );
   if (!file) return fail(res, 404, 'Attachment not found.');
+  // FIX V08: only the uploader, the artifact owner, or staff may download.
+  if (file.uploaderId !== req.account.id && file.ownerId !== req.account.id &&
+      !['officer', 'conservator'].includes(req.account.role)) {
+    return fail(res, 403, 'You cannot access this file.');
+  }
   const bytes = await readFile(join(UPLOAD_DIR, file.storedName));
-  // VULN V08: trusts the stored (client-supplied) content type and serves inline.
+  // Serve only the validated image type, never inline-executable, with nosniff
+  // and a forced download.
   res.set('Content-Type', file.contentType);
-  res.set('Content-Disposition', `inline; filename="${file.originalName}"`);
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('Content-Disposition', 'attachment');
   res.send(bytes);
 });
 
@@ -291,6 +364,19 @@ api.get('/attachments/:id', requireAccount, async (req, res) => {
 //  Loan workflow
 // --------------------------------------------------------------------------
 const organiserOnly = [requireAccount, requireRole('organiser')];
+
+// Load a loan and confirm the caller is a legitimate participant or staff.
+async function authorizedLoan(req, id) {
+  const { rows: [loan] } = await pool.query(
+    `SELECT lr.*, art.owner_id AS artifact_owner FROM loan_requests lr
+     JOIN artifacts art ON art.id = lr.artifact_id WHERE lr.id = $1`, [id],
+  );
+  if (!loan) return { loan: null };
+  const a = req.account;
+  const participant = a.role === 'officer' || a.role === 'conservator' ||
+    loan.organiser_id === a.id || loan.artifact_owner === a.id;
+  return { loan, participant };
+}
 
 api.post('/loans', organiserOnly, async (req, res) => {
   const { artifactId, startsOn, endsOn } = req.body ?? {};
@@ -319,48 +405,41 @@ api.get('/loans', organiserOnly, async (req, res) => {
   res.json(rows);
 });
 
-// VULN V02 (BOLA / broken object-level authorization): any signed-in user can
-// read any loan by id. There is no check that the caller is the owning
-// organiser, the artifact's lender, or an assigned reviewer/officer. The
-// hardened branch enforces participant-or-staff access.
+// FIX V02: only participants (owning organiser, artifact lender) or staff may
+// read a loan record.
 api.get('/loans/:id', requireAccount, async (req, res) => {
   const id = Number(req.params.id);
   if (!integerId(id)) return fail(res, 404, 'Loan not found.');
-  const { rows: [loan] } = await pool.query(
-    `SELECT ${loanColumns} FROM loan_requests WHERE id = $1`, [id],
-  );
-  if (!loan) return fail(res, 404, 'Loan not found.');
-  res.json(loan);
+  const { loan, participant } = await authorizedLoan(req, id);
+  if (!loan || !participant) return fail(res, 404, 'Loan not found.');
+  const { rows: [projected] } = await pool.query(`SELECT ${loanColumns} FROM loan_requests WHERE id = $1`, [id]);
+  res.json(projected);
 });
 
-// VULN V11 (mass assignment / object-property authorization): this generic
-// PATCH copies every key of the request body into the UPDATE. It is meant only
-// to edit draft fields (exhibition, dates), but a caller can also set
-// protected columns such as status, lender_consented, reviewer_id, approver_id
-// or even organiser_id, jumping the workflow or reassigning ownership. The
-// hardened branch uses a strict field allowlist and a state guard.
-const patchableColumns = {
-  exhibition: 'exhibition', startsOn: 'starts_on', endsOn: 'ends_on',
-  status: 'status', lenderConsented: 'lender_consented', reviewerId: 'reviewer_id',
-  approverId: 'approver_id', organiserId: 'organiser_id', decisionReason: 'decision_reason',
-};
-api.patch('/loans/:id', requireAccount, async (req, res) => {
+// FIX V11: strict field allowlist, owner-only, DRAFT-only. Protected columns
+// (status, consent, reviewer, approver, ownership) can never be set here.
+const patchableColumns = { exhibition: 'exhibition', startsOn: 'starts_on', endsOn: 'ends_on' };
+api.patch('/loans/:id', organiserOnly, async (req, res) => {
   const id = Number(req.params.id);
   if (!integerId(id)) return fail(res, 404, 'Loan not found.');
   const sets = [];
   const values = [];
-  for (const [key, value] of Object.entries(req.body ?? {})) {
-    if (!(key in patchableColumns)) continue;
-    values.push(value);
+  for (const [key, raw] of Object.entries(req.body ?? {})) {
+    if (!(key in patchableColumns)) return fail(res, 400, `Field "${key}" cannot be edited.`);
+    if ((key === 'startsOn' || key === 'endsOn') && !validDate(raw)) return fail(res, 400, 'Invalid date.');
+    if (key === 'exhibition' && !field(raw, 120)) return fail(res, 400, 'Invalid exhibition.');
+    values.push(raw);
     sets.push(`${patchableColumns[key]} = $${values.length}`);
   }
   if (!sets.length) return fail(res, 400, 'No updatable fields provided.');
-  values.push(id);
+  values.push(id, req.account.id);
   const { rows: [loan] } = await pool.query(
-    `UPDATE loan_requests SET ${sets.join(', ')} WHERE id = $${values.length} RETURNING ${loanColumns}`,
+    `UPDATE loan_requests SET ${sets.join(', ')}
+     WHERE id = $${values.length - 1} AND organiser_id = $${values.length} AND status = 'DRAFT'
+     RETURNING ${loanColumns}`,
     values,
   );
-  if (!loan) return fail(res, 404, 'Loan not found.');
+  if (!loan) return fail(res, 409, 'Only your own draft loan can be edited.');
   await audit(req.account.id, 'loan.patch', id, Object.keys(req.body ?? {}).join(','));
   res.json(loan);
 });
@@ -378,22 +457,25 @@ api.post('/loans/:id/submit', organiserOnly, async (req, res) => {
   res.json(loan);
 });
 
-// VULN V10 support (missing self-approval guard): the lender consent step does
-// not verify that the consenting lender is different from the organiser, nor
-// that the lender actually owns the artifact. Combined with a loose state
-// check this lets a single actor push a loan forward. The hardened branch
-// enforces lender-owns-artifact and lender != organiser.
+// FIX V10 (self-approval): the consenting lender must own the artifact and must
+// not be the organiser, and the loan must be SUBMITTED.
 api.post('/loans/:id/consent', requireAccount, requireRole('lender'), async (req, res) => {
   const id = Number(req.params.id);
   const approve = req.body?.approve !== false;
   if (!integerId(id)) return fail(res, 404, 'Loan not found.');
   const next = approve ? 'LENDER_CONSENTED' : 'REJECTED';
+  // Verify the lender owns the artifact, is not the organiser, and the loan is
+  // SUBMITTED — then transition by id (no ambiguous multi-table RETURNING).
+  const { rows: [guard] } = await pool.query(
+    `SELECT lr.id FROM loan_requests lr JOIN artifacts art ON art.id = lr.artifact_id
+     WHERE lr.id = $1 AND art.owner_id = $2 AND lr.organiser_id <> $2 AND lr.status = 'SUBMITTED'`,
+    [id, req.account.id],
+  );
+  if (!guard) return fail(res, 409, 'You can only consent to a submitted loan for an artifact you own.');
   const { rows: [loan] } = await pool.query(
-    `UPDATE loan_requests SET status = $2, lender_consented = $3
-     WHERE id = $1 RETURNING ${loanColumns}`,
+    `UPDATE loan_requests SET status = $2, lender_consented = $3 WHERE id = $1 RETURNING ${loanColumns}`,
     [id, next, approve],
   );
-  if (!loan) return fail(res, 404, 'Loan not found.');
   await audit(req.account.id, 'loan.consent', id, next);
   res.json(loan);
 });
@@ -404,10 +486,11 @@ api.post('/loans/:id/condition', requireAccount, requireRole('conservator'), asy
   const outcome = req.body?.outcome === 'flagged' ? 'flagged' : 'cleared';
   const notes = field(req.body?.notes, 2000);
   if (!integerId(id) || !notes) return fail(res, 400, 'Provide condition notes.');
+  const requiredState = phase === 'pre' ? 'LENDER_CONSENTED' : 'RETURN_PENDING';
   const { rows: [loan] } = await pool.query(
-    `SELECT ${loanColumns} FROM loan_requests WHERE id = $1`, [id],
+    `SELECT ${loanColumns} FROM loan_requests WHERE id = $1 AND status = $2`, [id, requiredState],
   );
-  if (!loan) return fail(res, 404, 'Loan not found.');
+  if (!loan) return fail(res, 409, `Loan is not in ${requiredState} for a ${phase}-loan check.`);
   await pool.query(
     `INSERT INTO condition_reports (loan_id, phase, reviewer_id, outcome, notes)
      VALUES ($1, $2, $3, $4, $5)`,
@@ -420,65 +503,61 @@ api.post('/loans/:id/condition', requireAccount, requireRole('conservator'), asy
   res.json({ ...loan, status: next, reviewerId: req.account.id });
 });
 
-// Officer final approval. Generates the one-time pickup code.
-// VULN V06 (CSRF): this cookie-authenticated, state-changing POST has no CSRF
-// token and no Origin/SameSite enforcement on this branch, so it can be driven
-// from an attacker page. The hardened branch adds a double-submit CSRF token
-// and an Origin check.
+// Officer final approval. FIX V06 is enforced by the global Origin/JSON guard.
+// FIX V09: the pickup code is a large random token, not a 4-digit number.
 api.post('/loans/:id/approve', requireAccount, requireRole('officer'), async (req, res) => {
   const id = Number(req.params.id);
   if (!integerId(id)) return fail(res, 404, 'Loan not found.');
-  // VULN V09 support: the pickup code is a short 4-digit number (0000-9999),
-  // which is what makes the un-throttled /handovers/confirm brute-forceable.
-  const pickupCode = String(randomInt(0, 10000)).padStart(4, '0');
+  const pickupCode = randomBytes(16).toString('base64url');   // ~128-bit, not guessable
   const { rows: [loan] } = await pool.query(
     `UPDATE loan_requests SET status = 'APPROVED', approver_id = $2, pickup_code = $3,
        pickup_used = false, pickup_attempts = 0
-     WHERE id = $1 RETURNING ${loanColumns}`,
+     WHERE id = $1 AND status = 'CONDITION_CLEARED' RETURNING ${loanColumns}`,
     [id, req.account.id, pickupCode],
   );
-  if (!loan) return fail(res, 404, 'Loan not found.');
+  if (!loan) return fail(res, 409, 'Loan must be condition-cleared before approval.');
   await audit(req.account.id, 'loan.approve', id);
   res.json(loan);
 });
 
-// VULN V02 (BOLA): the one-time handover/pickup code is returned to ANY
-// signed-in user who knows (or guesses) the loan id. It should only be
-// available to the owning organiser and the supervising officer.
+// FIX V02: the handover token is only disclosed to the owning organiser or
+// supervising staff.
 api.get('/loans/:id/handover-token', requireAccount, async (req, res) => {
   const id = Number(req.params.id);
   if (!integerId(id)) return fail(res, 404, 'Loan not found.');
-  const { rows: [loan] } = await pool.query(
-    'SELECT pickup_code AS "pickupCode", status FROM loan_requests WHERE id = $1', [id],
-  );
-  if (!loan || !loan.pickupCode) return fail(res, 404, 'No handover token for this loan.');
-  res.json({ loanId: id, pickupCode: loan.pickupCode, status: loan.status });
+  const { loan, participant } = await authorizedLoan(req, id);
+  const privileged = loan && (req.account.role === 'officer' || loan.organiser_id === req.account.id);
+  if (!loan || !participant || !privileged || !loan.pickup_code) {
+    return fail(res, 404, 'No handover token for this loan.');
+  }
+  res.json({ loanId: id, pickupCode: loan.pickup_code, status: loan.status });
 });
 
-// VULN V09 (missing rate limiting) + VULN V10 (workflow bypass): confirm checks
-// only that the supplied code matches. It does NOT require the caller to be an
-// officer, does NOT require the loan to be APPROVED, and does NOT cap attempts
-// or lock the loan after repeated wrong guesses. So (a) a 4-digit code can be
-// brute-forced in <=10000 tries, and (b) once known, anyone can flip the loan
-// to CHECKED_OUT regardless of role or state. The hardened branch enforces the
-// officer role + APPROVED state, single-use consumption, and per-loan attempt
-// limits with lockout.
-api.post('/handovers/confirm', requireAccount, async (req, res) => {
+// FIX V09 + V10: officer-only, loan must be APPROVED, code compared in constant
+// time, single-use consumption is atomic, and attempts are capped with lockout.
+api.post('/handovers/confirm', requireAccount, requireRole('officer'), async (req, res) => {
   const loanId = Number(req.body?.loanId);
-  const code = typeof req.body?.code === 'string' ? req.body.code
-    : (typeof req.body?.code === 'number' ? String(req.body.code).padStart(4, '0') : null);
+  const code = typeof req.body?.code === 'string' ? req.body.code : null;
   if (!integerId(loanId) || !code) return fail(res, 400, 'Provide loanId and code.');
   const { rows: [loan] } = await pool.query(
-    'SELECT pickup_code AS "pickupCode", status FROM loan_requests WHERE id = $1', [loanId],
-  );
-  if (!loan) return fail(res, 404, 'Loan not found.');
-  await pool.query('UPDATE loan_requests SET pickup_attempts = pickup_attempts + 1 WHERE id = $1', [loanId]);
-  if (loan.pickupCode !== code) return fail(res, 401, 'Incorrect pickup code.');
-  const { rows: [updated] } = await pool.query(
-    `UPDATE loan_requests SET status = 'CHECKED_OUT', pickup_used = true
-     WHERE id = $1 RETURNING ${loanColumns}`,
+    `UPDATE loan_requests SET pickup_attempts = pickup_attempts + 1
+     WHERE id = $1 AND status = 'APPROVED' AND pickup_used = false
+     RETURNING pickup_code AS "pickupCode", pickup_attempts AS "attempts"`,
     [loanId],
   );
+  if (!loan) return fail(res, 409, 'Loan is not awaiting handover.');
+  if (loan.attempts > 5) {
+    await pool.query("UPDATE loan_requests SET status = 'ON_HOLD' WHERE id = $1", [loanId]);
+    await audit(req.account.id, 'handover.locked', loanId);
+    return fail(res, 429, 'Too many attempts; loan placed on hold.');
+  }
+  if (!constantTimeEquals(loan.pickupCode, code)) return fail(res, 401, 'Incorrect pickup code.');
+  const { rows: [updated] } = await pool.query(
+    `UPDATE loan_requests SET status = 'CHECKED_OUT', pickup_used = true
+     WHERE id = $1 AND pickup_used = false AND status = 'APPROVED' RETURNING ${loanColumns}`,
+    [loanId],
+  );
+  if (!updated) return fail(res, 409, 'Handover already completed.');
   await audit(req.account.id, 'handover.confirm', loanId);
   res.json(updated);
 });
@@ -496,9 +575,14 @@ api.post('/loans/:id/return', organiserOnly, async (req, res) => {
   res.json(loan);
 });
 
+// FIX: closing requires a signed-off POST-return condition report to exist.
 api.post('/loans/:id/close', requireAccount, requireRole('officer'), async (req, res) => {
   const id = Number(req.params.id);
   if (!integerId(id)) return fail(res, 404, 'Loan not found.');
+  const { rows: [check] } = await pool.query(
+    "SELECT 1 FROM condition_reports WHERE loan_id = $1 AND phase = 'post'", [id],
+  );
+  if (!check) return fail(res, 409, 'A post-return condition report is required before closing.');
   const { rows: [loan] } = await pool.query(
     `UPDATE loan_requests SET status = 'CLOSED'
      WHERE id = $1 AND status = 'RETURN_PENDING' RETURNING ${loanColumns}`,
@@ -520,13 +604,8 @@ api.get('/admin/audit', requireAccount, requireRole('officer'), async (req, res)
   res.json(rows);
 });
 
-// VULN V03 (broken vertical access control / API function-level authorization):
-// provisioning privileged staff accounts (conservator, officer) is an
-// officer-only operation, but this handler only requires *any* signed-in
-// account. A plain organiser can therefore mint an officer account and
-// escalate to full privilege. The hardened branch guards this with
-// requireRole('officer').
-api.post('/admin/staff', requireAccount, async (req, res) => {
+// FIX V03: provisioning privileged staff is restricted to officers.
+api.post('/admin/staff', requireAccount, requireRole('officer'), async (req, res) => {
   const { password, role } = req.body ?? {};
   const email = emailField(req.body?.email);
   const displayName = field(req.body?.displayName, 80);
@@ -550,11 +629,11 @@ app.use((error, req, res, next) => {
   if (res.headersSent) return next(error);
   if (error.type === 'entity.parse.failed') return fail(res, 400, 'Invalid JSON.');
   if (error.status >= 400 && error.status < 500) return fail(res, error.status, 'Invalid request.');
-  console.error('Request failed', { name: error.name, code: error.code, message: error.message });
+  console.error('Request failed', { name: error.name, code: error.code });
   const status = req.path === '/api/v1/health' ? 503 : 500;
   fail(res, status, status === 503 ? 'Database unavailable.' : 'Unexpected server error.');
 });
 
 app.listen(Number(process.env.PORT || 3001), process.env.APP_HOST || '127.0.0.1', () => {
-  console.log(`MiraasLoop (VULNERABLE) ready at ${APP_ORIGIN}`);
+  console.log(`MiraasLoop (HARDENED) ready at ${APP_ORIGIN}`);
 });
