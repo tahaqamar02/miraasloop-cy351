@@ -1,11 +1,46 @@
 # MiraasLoop
 
-**CY-351 Web Application Security | Fall 2026 | Phase 0**  
+**CY-351 Web Application Security | Fall 2026**  
 **Working title:** Heritage Artifact Loan and Condition Verification System
 
-MiraasLoop is a proposed local web application for lending small heritage-display objects (or replicas) to temporary community and student exhibitions. It follows a loan from an owner's offer through consent, condition check, archive approval, handover, return and final closure. The interesting part is not catalog CRUD: each step belongs to a different role, and earlier approvals should not be editable by the next actor.
+MiraasLoop is a local web application for lending small heritage-display objects (or replicas) to temporary community and student exhibitions. It follows a loan from an owner's offer through consent, condition check, archive approval, handover, return and final closure. The interesting part is not catalog CRUD: each step belongs to a different role, and earlier approvals should not be editable by the next actor.
 
-> **Status on 21 November 2026:** Phase-0 planning repository only. The app, database migrations, exploits, hardening, and verification evidence have **not** yet been implemented. This repository is a prepared starting point, not a claim of completed coding or testing.
+> **Branch status (Phase 2):** this `vulnerable` branch is the **complete,
+> runnable vulnerable version**. It contains eleven intentional, documented,
+> exploitable weaknesses (V01–V11) plus one chained exploit, each tagged
+> `VULN Vxx` in `backend/src/server.js`. See **[docs/findings-log.md](docs/findings-log.md)**
+> and `evidence/vulnerable-exploit-run.txt`.
+>
+> ⚠️ **Do not deploy.** Localhost / isolated lab only, synthetic data only. The
+> matching mitigations live on the `hardened` branch.
+
+## Run it (both branches)
+
+```bash
+# one command: Postgres + migrations + seed + app, on http://localhost:5173
+docker compose up --build
+```
+
+Or run against your own Postgres without Docker:
+
+```bash
+npm install
+npm run build                     # build the React client
+export DATABASE_URL=postgresql://USER:PASS@localhost:5432/miraasloop
+npm run db:setup                  # migrations + synthetic seed
+npm start                         # API + client on http://localhost:3001
+```
+
+Seed logins (password `MiraasLoop-demo-2026` for all):
+`lender@`, `organiser@`, `organiser-b@`, `conservator@`, `officer@` `miraasloop.test`.
+
+## Reproduce the findings
+
+```bash
+BASE=http://localhost:5173 node tests/exploits.mjs     # 12/12 EXPLOITED here
+```
+
+The identical script run on the `hardened` branch reports every attack BLOCKED.
 
 ## Team
 
@@ -65,21 +100,9 @@ evidence/            Local-only screenshots/HTTP traces from later phases
 - `hardened`: same business functions with verified mitigations, traceable to the vulnerable findings.
 - Temporary branches: `feature/<short-name>`, `fix/<finding-id>`, merged only after teammate review.
 
-The two long-lived application branches already exist **in this downloaded local Git repository**. They initially point to the same Phase-0 planning commit. No remote GitHub repository is claimed to exist yet.
+`main` tracks documentation and milestones; `vulnerable` and `hardened` are the two long-lived application branches. Compare them directly with `git diff vulnerable..hardened -- backend/src/server.js`.
 
-## Next steps (Phase 1)
-
-1. Agree on state transitions and create migrations with *synthetic* accounts and objects.
-2. Build login/logout, four role checks, a minimal catalog and a real REST endpoint.
-3. Add the beginning of the loan request workflow; define API tests alongside features.
-4. Develop intentional weaknesses only on the `vulnerable` branch after normal functions work.
-5. Document and review each security scenario before testing it on local containers.
-
-Detailed documents: [architecture](docs/architecture.md) · [API](docs/api-outline.md) · [vulnerability plan](docs/vulnerability-plan.md) · [team and schedule](docs/team-and-schedule.md) · [ethics](docs/ethics-and-ai-use.md).
-
-## Quick start
-
-There is **no runnable application yet** in Phase 0; commands such as `docker compose up` will be added and verified with the Phase-1 skeleton. This avoids claiming that a planned application is already running.
+Detailed documents: [architecture](docs/architecture.md) · [API](docs/api-outline.md) · [vulnerability plan](docs/vulnerability-plan.md) · [findings log](docs/findings-log.md) · [workflow](docs/workflow.md) · [team and schedule](docs/team-and-schedule.md) · [ethics](docs/ethics-and-ai-use.md).
 
 ## Creating the required PRIVATE GitHub repository
 
