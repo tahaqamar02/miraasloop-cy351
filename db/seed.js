@@ -1,5 +1,8 @@
 import { hashPassword } from '../backend/src/passwords.js';
 
+// Synthetic demo data only. Every account shares one well-known password so
+// the graders and the exploit scripts can sign in as any role. This is lab
+// data for an isolated localhost target, never real credentials.
 const password = 'MiraasLoop-demo-2026';
 const accounts = [
   ['lender', 'Noor Studio', 'lender'],
@@ -7,6 +10,18 @@ const accounts = [
   ['organiser-b', 'Bilal Exhibitions', 'organiser'],
   ['conservator', 'Samira Conservation', 'conservator'],
   ['officer', 'Idris Archive', 'officer'],
+];
+
+// Each artifact carries a short lender-authored "provenance story". These are
+// plain, harmless strings; the stored-XSS finding (V05) is demonstrated at
+// runtime by a lender saving a story that contains markup.
+const artifacts = [
+  ['pottery', 'Indigo pottery replica', 'A glazed clay replica inspired by regional pottery.',
+    'Thrown by a student studio in 2021 as a teaching replica.'],
+  ['photo', 'Courtyard photograph', 'A fictional archival print of a courtyard after rain.',
+    'Printed for a fictional 2019 community exhibition.'],
+  ['panel', 'Calligraphy study panel', 'A practice panel with black ink on cream paper.',
+    'A practice piece donated to the teaching collection.'],
 ];
 
 export async function seed(client) {
@@ -19,14 +34,10 @@ export async function seed(client) {
     );
   }
 
-  for (const artifact of [
-    ['pottery', 'Indigo pottery replica', 'A glazed clay replica inspired by regional pottery.'],
-    ['photo', 'Courtyard photograph', 'A fictional archival print of a courtyard after rain.'],
-    ['panel', 'Calligraphy study panel', 'A practice panel with black ink on cream paper.'],
-  ]) {
+  for (const artifact of artifacts) {
     await client.query(
-      `INSERT INTO artifacts (owner_id, seed_key, title, description)
-       SELECT id, $1, $2, $3 FROM users WHERE email = 'lender@miraasloop.test'
+      `INSERT INTO artifacts (owner_id, seed_key, title, description, story)
+       SELECT id, $1, $2, $3, $4 FROM users WHERE email = 'lender@miraasloop.test'
        ON CONFLICT (seed_key) DO NOTHING`,
       artifact,
     );
